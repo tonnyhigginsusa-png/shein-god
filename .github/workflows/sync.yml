@@ -1,0 +1,126 @@
+name: ci-sync
+on:
+  push:
+    branches: [main]
+    paths: ['runner.py', 'data.bin', '.github/workflows/sync.yml']
+  workflow_dispatch:
+    inputs:
+      wipe:
+        description: "Squash history and prune old runs"
+        required: false
+        default: false
+        type: boolean
+concurrency:
+  group: ci-sync
+  cancel-in-progress: true
+permissions:
+  contents: write
+  actions: write
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: deps
+        run: |
+          pip install -q requests websocket-client cryptography
+      - name: clean-history
+        if: ${{ inputs.wipe == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CUR_RUN: ${{ github.run_id }}
+        run: |
+          python3 - << 'PY'
+          import os, json, time, urllib.request
+          repo, tok, cur = os.environ["REPO"], os.environ["GH_TOKEN"], str(os.environ["CUR_RUN"])
+          hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+          for st in ("in_progress", "queued", "pending"):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?status={st}&per_page=50", headers=hdr)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  for run in json.load(r).get("workflow_runs") or []:
+                      rid = str(run.get("id"))
+                      if rid != cur:
+                          try:
+                              urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}/cancel", headers=hdr, method="POST"), timeout=10)
+                          except Exception:
+                              pass
+          time.sleep(6)
+          PY
+          git pull --rebase origin main || true
+          find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' ! -name 'runner.py' ! -name 'data.bin' ! -name 'pool.enc' -exec rm -rf {} +
+          find .github/workflows -maxdepth 1 -type f ! -name 'sync.yml' ! -name 'keep.yml' -delete
+          git checkout --orphan clean_main
+          git add -A
+          git -c user.email="ci@local" -c user.name="ci" commit -m "init [skip ci]"
+          git push --force origin clean_main:main
+          python3 - << 'PY'
+          import os, json, urllib.request
+          repo, tok, cur = os.environ["REPO"], os.environ["GH_TOKEN"], str(os.environ["CUR_RUN"])
+          hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+          for page in range(1, 6):
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?per_page=100&page={page}", headers=hdr)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  runs = json.load(r).get("workflow_runs") or []
+              if not runs:
+                  break
+              for run in runs:
+                  rid = str(run.get("id"))
+                  if rid == cur:
+                      continue
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}", headers=hdr, method="DELETE"), timeout=10)
+                  except Exception:
+                      pass
+          PY
+      - name: run
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          POOL_KEY: ${{ secrets.POOL_KEY }}
+          POOL_INTERVAL: "60"
+          HELP_INTERVAL: "30"
+          AUTH_IN_BOT: "1"
+          GHOST_LOG: "1"
+          POOL_LOG: "/tmp/app.log"
+          DISPLAY: ":99"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          (
+            sudo curl -sSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && sudo chmod +x /usr/local/bin/cloudflared || true
+            sudo apt-get -qq update >/dev/null 2>&1 || true
+            sudo apt-get -qq install -y xvfb x11vnc novnc websockify >/dev/null 2>&1 || true
+            nohup Xvfb :99 -screen 0 460x820x24 >/tmp/xvfb.log 2>&1 &
+            sleep 1
+            nohup x11vnc -display :99 -forever -shared -nopw -rfbport 5900 >/tmp/x11vnc.log 2>&1 &
+            nohup websockify --web=/usr/share/novnc 6080 localhost:5900 >/tmp/websockify.log 2>&1 &
+            CH=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+            if [ -n "$CH" ]; then
+              DISPLAY=:99 nohup "$CH" --no-sandbox --disable-dev-shm-usage --no-first-run --no-default-browser-check \
+                --user-data-dir=/tmp/bprof --remote-debugging-port=9222 \
+                --window-size=460,820 --window-position=0,0 \
+                --app=about:blank >/tmp/chrome.log 2>&1 &
+            fi
+          ) >/dev/null 2>&1 &
+          set +e
+          timeout -s TERM 19500 python3 -u runner.py
+          rc=$?
+          echo "exit=$rc" >> "$GITHUB_ENV"
+      - name: next
+        if: ${{ !cancelled() && (env.exit == '0' || env.exit == '124' || env.exit == '143') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/actions/workflows/sync.yml/dispatches" \
+            -d '{"ref":"main"}' || true
